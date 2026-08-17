@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+from collections.abc import Callable
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+from uuid import uuid4
+
+import httpx
+from agno.knowledge.content import Content
+from agno.knowledge.reader.text_reader import TextReader
+from bs4 import BeautifulSoup
+from docx import Document as DocxDocument
+from fastapi import HTTPException, UploadFile
+from pypdf import PdfReader
+
+from app.config import Settings
+from app.rag import RagRuntime
+from app.schemas import DocumentItem
+
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".pdf", ".docx", ".csv", ".json", ".html", ".htm"}
+
+
+def _safe_filename(name: str) -> str:
+    basename = Path(name).name.strip()
+    cleaned = re.sub(r"[^\w.\-()\u4e00-\u9fff ]+", "_", basename, flags=re.UNICODE)
+    return cleaned[:180] or "document.txt"
+
+
+def extract_text(filename: str, content: bytes) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise ValueError(f"不支持 {suffix or '无扩展名'} 文件")
+
+    if suffix == ".pdf":
+        reader = PdfReader(BytesIO(content))
+        text = "\n\n".join(page.extract_text() or "" for page in reader.pages)
+    elif suffix == ".docx":
+        document = DocxDocument(BytesIO(content))
+        text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    else:
+        try:
+            decoded = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            decoded = content.decode("gb18030")
+        if suffix in {".html", ".htm"}:
+            text = BeautifulSoup(decoded, "html.parser").get_text("\n", strip=True)
+        else:
+            text = decoded
+
+    normalized = re.sub(r"\n{4,}", "\n\n\n", text).strip()
+    if not normalized:
+        raise ValueError("文件中没有提取到可索引文本")
+    return normalized
+
+
+def content_to_item(content: Content) -> DocumentItem:
+    metadata = content.metadata or {}
+    status = content.status.value if hasattr(content.status, "value") else str(content.status or "unknown")
+    return DocumentItem(
+        id=content.id or "",
+        name=content.name or str(metadata.get("source_name") or "未命名文档"),
+        kind=str(metadata.get("source_kind") or "file"),
+        status=status,
+        size=content.size or metadata.get("size"),
+        created_at=content.created_at,
+        source_url=metadata.get("source_url"),
+        error=content.status_message,
+    )
+
+
+async def _find_content(runtime: RagRuntime, predicate: Callable[[Content], bool]) -> Content:
+    contents, _ = await runtime.knowledge.aget_content(
+        limit=1000,
+        page=1,
+        sort_by="updated_at",
+        sort_order="desc",
+    )
+    match = next((content for content in contents if predicate(content)), None)
+    if match is None:
+        raise RuntimeError("资料已处理，但未能读取对应的知识库记录")
+    return match
+
+
+async def ingest_upload(file: UploadFile, runtime: RagRuntime, settings: Settings) -> DocumentItem:
+    filename = _safe_filename(file.filename or "document.txt")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=415, detail=f"不支持 {suffix or '无扩展名'} 文件")
+
+    content = await file.read(settings.max_upload_bytes + 1)
+    if len(content) > settings.max_upload_bytes:
+        raise HTTPException(status_code=413, detail=f"单个文件不能超过 {settings.max_upload_mb} MB")
+    if not content:
+        raise HTTPException(status_code=400, detail="不能上传空文件")
+
+    try:
+        text = extract_text(filename, content)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"解析 {filename} 失败：{exc}") from exc
+
+    stored_name = f"{uuid4().hex}-{filename}"
+    stored_path = settings.uploads_dir / stored_name
+    stored_path.write_bytes(content)
+    metadata = {
+        "source_name": filename,
+        "source_kind": "file",
+        "stored_name": stored_name,
+        "size": len(content),
+    }
+    try:
+        await runtime.knowledge.ainsert(
+            name=filename,
+            description=f"用户上传的 {suffix.removeprefix('.').upper()} 文件",
+            text_content=text,
+            metadata=metadata,
+            reader=TextReader(chunk_size=settings.chunk_size),
+            upsert=True,
+        )
+    except Exception:
+        stored_path.unlink(missing_ok=True)
+        raise
+
+    inserted = await _find_content(
+        runtime,
+        lambda item: (item.metadata or {}).get("stored_name") == stored_name,
+    )
+    return content_to_item(inserted)
+
+
+def _ensure_public_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="只支持有效的 HTTP/HTTPS 地址")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="URL 不能包含用户名或密码")
+
+    try:
+        default_port = 443 if parsed.scheme == "https" else 80
+        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or default_port)}
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=400, detail="无法解析网页域名") from exc
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if not ip.is_global:
+            raise HTTPException(status_code=400, detail="不允许访问本机或内网地址")
+
+
+async def ingest_url(url: str, name: str | None, runtime: RagRuntime, settings: Settings) -> DocumentItem:
+    try:
+        current_url = url
+        raw = b""
+        content_type = ""
+        final_url = url
+        async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+            for _ in range(6):
+                _ensure_public_url(current_url)
+                next_url: str | None = None
+                async with client.stream(
+                    "GET",
+                    current_url,
+                    headers={"User-Agent": "AgnoRAG/1.0"},
+                ) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise HTTPException(status_code=422, detail="网页重定向缺少目标地址")
+                        next_url = urljoin(current_url, location)
+                    else:
+                        response.raise_for_status()
+                        chunks: list[bytes] = []
+                        size = 0
+                        async for chunk in response.aiter_bytes():
+                            size += len(chunk)
+                            if size > settings.max_upload_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"网页内容不能超过 {settings.max_upload_mb} MB",
+                                )
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        content_type = response.headers.get("content-type", "")
+                        final_url = str(response.url)
+                if next_url is None:
+                    break
+                current_url = next_url
+            else:
+                raise HTTPException(status_code=422, detail="网页重定向次数过多")
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=422, detail=f"抓取网页失败：{exc}") from exc
+
+    if "html" in content_type:
+        soup = BeautifulSoup(raw, "html.parser")
+        for element in soup(["script", "style", "noscript", "svg"]):
+            element.decompose()
+        title = soup.title.get_text(strip=True) if soup.title else None
+        text = soup.get_text("\n", strip=True)
+    elif content_type.startswith("text/") or "json" in content_type:
+        title = None
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        raise HTTPException(status_code=415, detail="该 URL 不是可解析的网页或文本资源")
+
+    text = re.sub(r"\n{4,}", "\n\n\n", text).strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="网页中没有提取到可索引文本")
+
+    display_name = (name or title or urlparse(final_url).hostname or "网页资料")[:160]
+    await runtime.knowledge.ainsert(
+        name=display_name,
+        description=f"从 {final_url} 导入的网页",
+        text_content=text,
+        metadata={
+            "source_name": display_name,
+            "source_kind": "url",
+            "source_url": final_url,
+            "size": len(raw),
+        },
+        reader=TextReader(chunk_size=settings.chunk_size),
+        upsert=True,
+    )
+    inserted = await _find_content(
+        runtime,
+        lambda item: (item.metadata or {}).get("source_url") == final_url,
+    )
+    return content_to_item(inserted)
