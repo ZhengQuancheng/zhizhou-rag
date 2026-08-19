@@ -104,6 +104,10 @@ class Settings(BaseSettings):
     reranker_top_n: int = 6
     chunk_size: int = 1800
     max_upload_mb: int = 15
+    # Byte limits say little about indexing cost: a 14 MB plain-text file is small to download but
+    # embeds into thousands of chunks and takes hours. Cap the chunk count so oversized sources
+    # fail immediately with an explanation instead of appearing to hang.
+    max_document_chunks: int = 1200
 
     data_dir: Path = ROOT_DIR / "data"
 

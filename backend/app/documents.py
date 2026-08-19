@@ -25,6 +25,52 @@ from app.store import store
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".pdf", ".docx", ".csv", ".json", ".html", ".htm"}
 
+# Ranges an ingest must never reach: the loopback and link-local blocks that expose this host and
+# cloud metadata endpoints, RFC1918/ULA intranets, and CGNAT space used by overlays like Tailscale.
+# `ip.is_global` is deliberately not used, because it also rejects 198.18.0.0/15 — the benchmarking
+# block that transparent proxies (Clash, sing-box) hand out as synthetic fake-IP DNS answers, which
+# would make every public domain unreachable behind such a proxy.
+BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
+
+
+def is_blocked_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return any(ip.version == network.version and ip in network for network in BLOCKED_NETWORKS)
+
+
+def _guard_index_size(text: str, label: str, settings: Settings) -> None:
+    estimated = max(1, -(-len(text) // max(settings.chunk_size, 1)))
+    if estimated > settings.max_document_chunks:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"{label} 约需 {estimated} 个分块，超过单份资料上限 "
+                f"{settings.max_document_chunks}。请拆分后分批导入。"
+            ),
+        )
+
 
 def _safe_filename(name: str) -> str:
     basename = Path(name).name.strip()
@@ -106,6 +152,7 @@ async def ingest_upload(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"解析 {filename} 失败：{exc}") from exc
 
+    _guard_index_size(text, filename, settings)
     knowledge = knowledge_manager.get(knowledge_base_id)
     stored_name = f"{uuid4().hex}-{filename}"
     stored_path = store.uploads_dir(knowledge_base_id) / stored_name
@@ -117,7 +164,8 @@ async def ingest_upload(
         "size": len(content),
     }
     try:
-        await knowledge.ainsert(
+        await knowledge_manager.insert(
+            knowledge_base_id,
             name=filename,
             description=f"用户上传的 {suffix.removeprefix('.').upper()} 文件",
             text_content=text,
@@ -149,9 +197,11 @@ def _ensure_public_url(url: str) -> None:
     except socket.gaierror as exc:
         raise HTTPException(status_code=400, detail="无法解析网页域名") from exc
     for address in addresses:
-        ip = ipaddress.ip_address(address)
-        if not ip.is_global:
-            raise HTTPException(status_code=400, detail="不允许访问本机或内网地址")
+        if is_blocked_address(address):
+            raise HTTPException(
+                status_code=400,
+                detail=f"不允许访问本机或内网地址（{parsed.hostname} 解析到 {address}）",
+            )
 
 
 async def ingest_url(
@@ -219,7 +269,9 @@ async def ingest_url(
 
     knowledge = knowledge_manager.get(knowledge_base_id)
     display_name = (name or title or urlparse(final_url).hostname or "网页资料")[:160]
-    await knowledge.ainsert(
+    _guard_index_size(text, display_name, settings)
+    await knowledge_manager.insert(
+        knowledge_base_id,
         name=display_name,
         description=f"从 {final_url} 导入的网页",
         text_content=text,
