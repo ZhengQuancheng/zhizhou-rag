@@ -1,26 +1,15 @@
-import { AgnoAgent } from "@ag-ui/agno";
-import {
-  CopilotRuntime,
-  ExperimentalEmptyAdapter,
-  copilotRuntimeNextJSAppRouterEndpoint,
-} from "@copilotkit/runtime";
-import { NextRequest } from "next/server";
+import { createCopilotRuntimeHandler } from "@copilotkit/runtime/v2";
 
-const backendUrl = (process.env.BACKEND_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
-const serviceAdapter = new ExperimentalEmptyAdapter();
+import { COPILOTKIT_BASE_PATH, copilotRuntime } from "@/lib/copilot-runtime";
 
-const runtime = new CopilotRuntime({
-  agents: {
-    rag_agent: new AgnoAgent({ url: `${backendUrl}/agui` }),
-  },
+// Fallback for clients that use the single-route protocol when runtime discovery is interrupted.
+const handler = createCopilotRuntimeHandler({
+  runtime: copilotRuntime,
+  basePath: COPILOTKIT_BASE_PATH,
+  mode: "single-route",
 });
 
-export const POST = async (request: NextRequest) => {
-  const { handleRequest } = copilotRuntimeNextJSAppRouterEndpoint({
-    runtime,
-    serviceAdapter,
-    endpoint: "/api/copilotkit",
-  });
-  return handleRequest(request);
-};
-
+export const GET = handler;
+export const POST = handler;
+export const OPTIONS = handler;
+export const dynamic = "force-dynamic";

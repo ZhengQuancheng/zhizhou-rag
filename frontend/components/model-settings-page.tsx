@@ -23,7 +23,7 @@ import {
 import Link from "next/link";
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
-import { ragApi } from "@/lib/api";
+import { systemApi } from "@/lib/api";
 import type { ConnectionTestResult, RuntimeSettings, RuntimeSettingsUpdate } from "@/lib/types";
 
 type TestComponent = ConnectionTestResult["component"];
@@ -165,7 +165,7 @@ export function ModelSettingsPage() {
 
   const load = useCallback(async () => {
     try {
-      const settings = await ragApi.getSettings();
+      const settings = await systemApi.settings();
       setSaved(settings);
       setForm(toForm(settings));
     } catch (error) {
@@ -209,7 +209,7 @@ export function ModelSettingsPage() {
     setSaving(true);
     setNotice(null);
     try {
-      const next = await ragApi.saveSettings({
+      const next = await systemApi.saveSettings({
         ...form,
         main_model_api_key: mainModelKey.trim() || null,
         embedding_api_key: embeddingKey.trim() || null,
@@ -233,7 +233,7 @@ export function ModelSettingsPage() {
     setTesting(component);
     setNotice(null);
     try {
-      const result = await ragApi.testComponent(component);
+      const result = await systemApi.testComponent(component);
       setTestResults((current) => ({ ...current, [component]: result }));
     } catch (error) {
       setNotice({ kind: "error", message: error instanceof Error ? error.message : "连接测试失败" });

@@ -14,6 +14,42 @@ export type DocumentList = {
   total: number;
 };
 
+export type KnowledgeBase = {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  document_count: number;
+  conversation_count: number;
+};
+
+export type ConversationRole = "user" | "assistant";
+
+export type ConversationMessage = {
+  id: string;
+  role: ConversationRole;
+  content: string;
+};
+
+export type Conversation = {
+  id: string;
+  knowledge_base_id: string;
+  title: string;
+  messages: ConversationMessage[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type ConversationSummary = {
+  id: string;
+  knowledge_base_id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+};
+
 export type PublicConfig = {
   app_name: string;
   model: string;

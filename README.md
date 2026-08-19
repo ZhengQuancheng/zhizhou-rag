@@ -1,35 +1,57 @@
 # 知舟 RAG
 
-一个可直接运行的本地知识库问答工作台：Agno 负责 RAG、会话和模型编排，AG-UI 负责事件流协议，CopilotKit 提供流式聊天界面。
+一个可直接运行的本地知识库问答工作台：Agno 负责 RAG、会话和模型编排，AG-UI 负责事件流协议，CopilotKit v2 负责前端与智能体的连接。界面为自建的三栏工作台，没有任何悬浮聊天窗。
 
 ## 已实现
 
+- **多知识库**：可建立任意多个知识库，资料、向量、原文件、对话彼此完全隔离
+- **每库多轮对话**：每个知识库拥有独立的对话列表，可新建、重命名、删除，历史持久化后可随时切回
+- **级联清除**：删除知识库会一并清除它的向量库、原文件、内容索引、全部对话和 Agno 会话
+- **删除资料即删向量**：移除单份资料时同步删除其在 LanceDB 中的全部分块和本地原文件
 - 多文件上传：PDF、DOCX、Markdown、TXT、CSV、JSON、HTML
 - 公共网页导入，并阻止本机／内网 URL
+- 工具式 RAG：智能体按当前对话解析所属知识库后调用检索工具，只在该库范围内作答
+- 基于资料作答、编号引用、资料不足提示、Markdown 与表格渲染
 - 独立的 OpenAI 兼容主模型与 Embedding 服务
 - 独立的 HTTP Reranker 服务，兼容常见 `results` / `data` 响应格式
 - 三套独立模型名称、服务地址和 API Key，可在运行时热更新
-- 基于资料作答、编号引用、资料不足提示
-- SQLite 会话与知识条目持久化，LanceDB 本地向量持久化
-- 知识库列表、原文件下载、删除、检索预览
 - 独立模型配置页：主模型、Embedding、Reranker、召回参数和连接测试
-- 响应式 CopilotKit 工作台和服务健康状态
+- 响应式三栏工作台（知识库侧栏 / 对话区 / 资料面板）和服务健康状态
 
 ## 架构
 
 ```text
-浏览器
-  ├─ /backend/* ───────────────► FastAPI 文档管理 API
-  └─ /api/copilotkit ─► CopilotRuntime ─► /agui
-                                              │
-                         Agno Agent ◄─────────┘
-                              │
-              ┌───────────────┼────────────────┐
-              ▼               ▼                ▼
-       OpenAI-compatible  OpenAI-compatible  SQLite / LanceDB
-         生成模型           Embedding         会话、条目、向量
-                               │
-                         HTTP Reranker
+浏览器（自建三栏工作台，无悬浮窗）
+  ├─ /backend/* ───────────────► FastAPI 知识库 / 对话 / 文档 API
+  └─ /api/copilotkit ─► CopilotRuntime v2 ─► /agui
+                                                 │
+                            Agno Agent ◄─────────┘
+                                 │ threadId = 对话 ID → 解析所属知识库
+                                 ▼
+                          search_knowledge_base
+              ┌──────────────────┼────────────────────┐
+              ▼                  ▼                    ▼
+       OpenAI-compatible  OpenAI-compatible   每个知识库独立的
+         生成模型            Embedding        LanceDB + contents.db
+                                 │
+                           HTTP Reranker
+```
+
+## 数据布局
+
+每个知识库是 `data/knowledge-bases/` 下的一个独立目录，删除知识库等价于删除该目录：
+
+```text
+data/
+├─ rag.db                          # Agno 会话
+├─ runtime-config.json             # 运行时模型配置（0600）
+└─ knowledge-bases/
+   └─ <知识库 ID>/
+      ├─ knowledge-base.json       # 名称、描述、时间戳
+      ├─ contents.db               # 该库的资料索引
+      ├─ lancedb/                  # 该库的向量表
+      ├─ uploads/                  # 该库的原文件
+      └─ conversations/            # 该库的多轮对话
 ```
 
 ## 环境要求
@@ -110,7 +132,14 @@ npm run dev
 
 保存后配置会立即应用到后续请求，并持久化在本机 `data/runtime-config.json`。该文件权限会设置为 `0600`；页面只返回凭据是否已配置，不会把 API Key 回传给浏览器。环境变量中的 Key 只有在页面输入替换值时才会写入该文件。
 
-已有资料时，Embedding 模型、服务地址和向量维度会锁定，避免同一向量表混入不兼容的向量；删除全部资料后即可修改。Embedding Key、主模型、Reranker 和检索参数不受此限制。
+任意知识库中还有资料时，Embedding 模型、服务地址和向量维度会锁定，避免向量表混入不兼容的向量；清空所有知识库的资料后即可修改。Embedding Key、主模型、Reranker 和检索参数不受此限制。
+
+## 使用流程
+
+1. 左栏“新建知识库”，为一批资料建立独立空间；首次打开会自动创建“我的知识库”。
+2. 右栏拖入文件或导入网页，资料只进入当前选中的知识库。
+3. 中间提问。智能体先检索当前知识库，再按编号引用作答，并在末尾列出参考来源。
+4. 同一个知识库下可以用左栏的“新建对话”开多轮独立会话，切换知识库会自动切到它自己的对话列表。
 
 ## 验证
 
@@ -132,10 +161,19 @@ npm run build
 | `GET` | `/api/health` | 模型与向量库状态 |
 | `GET` / `PUT` | `/api/settings` | 读取或更新运行配置 |
 | `POST` | `/api/settings/test/{component}` | 测试主模型、Embedding 或 Reranker |
-| `GET` | `/api/documents` | 列出知识库资料 |
-| `POST` | `/api/documents` | 上传一个或多个文件 |
-| `POST` | `/api/documents/url` | 导入公共网页 |
-| `DELETE` | `/api/documents/{id}` | 删除资料及其向量 |
-| `POST` | `/api/search` | 查看检索和重排结果 |
+| `GET` / `POST` | `/api/knowledge-bases` | 列出或新建知识库 |
+| `GET` / `PUT` | `/api/knowledge-bases/{kb}` | 读取或重命名知识库 |
+| `DELETE` | `/api/knowledge-bases/{kb}` | 删除知识库及其全部数据 |
+| `GET` | `/api/knowledge-bases/{kb}/documents` | 列出该库资料 |
+| `POST` | `/api/knowledge-bases/{kb}/documents` | 上传一个或多个文件 |
+| `POST` | `/api/knowledge-bases/{kb}/documents/url` | 导入公共网页 |
+| `DELETE` | `/api/knowledge-bases/{kb}/documents/{id}` | 删除资料及其向量 |
+| `GET` | `/api/knowledge-bases/{kb}/documents/{id}/download` | 下载本地原文件 |
+| `POST` | `/api/knowledge-bases/{kb}/search` | 查看检索和重排结果 |
+| `GET` / `POST` | `/api/knowledge-bases/{kb}/conversations` | 列出或新建对话 |
+| `GET` / `PUT` / `DELETE` | `/api/knowledge-bases/{kb}/conversations/{id}` | 读取、更新或删除对话 |
 
-数据默认保存在 `data/`，该目录已加入 `.gitignore`。删除知识条目时会同时删除对应向量和本地原文件。
+数据默认保存在 `data/`，该目录已加入 `.gitignore`。
+
+- 删除一份资料：同时删除它在该库 LanceDB 中的全部向量分块、内容索引记录和本地原文件。
+- 删除一个知识库：整个知识库目录（向量、原文件、内容索引、对话）连同对应的 Agno 会话一并清除，其他知识库不受影响。

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+
+ConversationRole = Literal["user", "assistant"]
 
 
 class DocumentItem(BaseModel):
@@ -24,6 +27,79 @@ class DocumentList(BaseModel):
 class UrlIngestRequest(BaseModel):
     url: HttpUrl
     name: str | None = Field(default=None, max_length=160)
+
+
+class KnowledgeBase(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    created_at: datetime
+    updated_at: datetime
+    document_count: int = 0
+    conversation_count: int = 0
+
+
+class KnowledgeBaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+
+    @field_validator("name", "description")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return value.strip()
+
+
+class KnowledgeBaseUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=400)
+
+    @field_validator("name", "description")
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
+
+
+class ConversationMessage(BaseModel):
+    id: str
+    role: ConversationRole
+    content: str
+
+
+class Conversation(BaseModel):
+    id: str
+    knowledge_base_id: str
+    title: str
+    messages: list[ConversationMessage] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    knowledge_base_id: str
+    title: str
+    message_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationCreate(BaseModel):
+    title: str = Field(default="新对话", min_length=1, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        return value.strip() or "新对话"
+
+
+class ConversationUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    messages: list[ConversationMessage] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def strip_optional_title(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
 
 
 class SearchRequest(BaseModel):

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 from agno.knowledge.content import Content
+from agno.knowledge.knowledge import Knowledge
 from agno.knowledge.reader.text_reader import TextReader
 from bs4 import BeautifulSoup
 from docx import Document as DocxDocument
@@ -18,8 +19,9 @@ from fastapi import HTTPException, UploadFile
 from pypdf import PdfReader
 
 from app.config import Settings
-from app.rag import RagRuntime
+from app.knowledge import knowledge_manager
 from app.schemas import DocumentItem
+from app.store import store
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".pdf", ".docx", ".csv", ".json", ".html", ".htm"}
 
@@ -72,8 +74,8 @@ def content_to_item(content: Content) -> DocumentItem:
     )
 
 
-async def _find_content(runtime: RagRuntime, predicate: Callable[[Content], bool]) -> Content:
-    contents, _ = await runtime.knowledge.aget_content(
+async def _find_content(knowledge: Knowledge, predicate: Callable[[Content], bool]) -> Content:
+    contents, _ = await knowledge.aget_content(
         limit=1000,
         page=1,
         sort_by="updated_at",
@@ -85,7 +87,9 @@ async def _find_content(runtime: RagRuntime, predicate: Callable[[Content], bool
     return match
 
 
-async def ingest_upload(file: UploadFile, runtime: RagRuntime, settings: Settings) -> DocumentItem:
+async def ingest_upload(
+    knowledge_base_id: str, file: UploadFile, settings: Settings
+) -> DocumentItem:
     filename = _safe_filename(file.filename or "document.txt")
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
@@ -102,8 +106,9 @@ async def ingest_upload(file: UploadFile, runtime: RagRuntime, settings: Setting
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"解析 {filename} 失败：{exc}") from exc
 
+    knowledge = knowledge_manager.get(knowledge_base_id)
     stored_name = f"{uuid4().hex}-{filename}"
-    stored_path = settings.uploads_dir / stored_name
+    stored_path = store.uploads_dir(knowledge_base_id) / stored_name
     stored_path.write_bytes(content)
     metadata = {
         "source_name": filename,
@@ -112,7 +117,7 @@ async def ingest_upload(file: UploadFile, runtime: RagRuntime, settings: Setting
         "size": len(content),
     }
     try:
-        await runtime.knowledge.ainsert(
+        await knowledge.ainsert(
             name=filename,
             description=f"用户上传的 {suffix.removeprefix('.').upper()} 文件",
             text_content=text,
@@ -125,7 +130,7 @@ async def ingest_upload(file: UploadFile, runtime: RagRuntime, settings: Setting
         raise
 
     inserted = await _find_content(
-        runtime,
+        knowledge,
         lambda item: (item.metadata or {}).get("stored_name") == stored_name,
     )
     return content_to_item(inserted)
@@ -149,7 +154,9 @@ def _ensure_public_url(url: str) -> None:
             raise HTTPException(status_code=400, detail="不允许访问本机或内网地址")
 
 
-async def ingest_url(url: str, name: str | None, runtime: RagRuntime, settings: Settings) -> DocumentItem:
+async def ingest_url(
+    knowledge_base_id: str, url: str, name: str | None, settings: Settings
+) -> DocumentItem:
     try:
         current_url = url
         raw = b""
@@ -210,8 +217,9 @@ async def ingest_url(url: str, name: str | None, runtime: RagRuntime, settings: 
     if not text:
         raise HTTPException(status_code=422, detail="网页中没有提取到可索引文本")
 
+    knowledge = knowledge_manager.get(knowledge_base_id)
     display_name = (name or title or urlparse(final_url).hostname or "网页资料")[:160]
-    await runtime.knowledge.ainsert(
+    await knowledge.ainsert(
         name=display_name,
         description=f"从 {final_url} 导入的网页",
         text_content=text,
@@ -225,7 +233,30 @@ async def ingest_url(url: str, name: str | None, runtime: RagRuntime, settings: 
         upsert=True,
     )
     inserted = await _find_content(
-        runtime,
+        knowledge,
         lambda item: (item.metadata or {}).get("source_url") == final_url,
     )
     return content_to_item(inserted)
+
+
+async def delete_document(knowledge_base_id: str, content_id: str) -> None:
+    """Remove a source, the vectors it produced and its stored original file."""
+    knowledge = knowledge_manager.get(knowledge_base_id)
+    content = await knowledge.aget_content_by_id(content_id)
+    if content is None:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    metadata = content.metadata or {}
+    await knowledge_manager.remove_content(knowledge_base_id, content_id, metadata)
+    stored_name = metadata.get("stored_name")
+    if isinstance(stored_name, str):
+        (store.uploads_dir(knowledge_base_id) / Path(stored_name).name).unlink(missing_ok=True)
+
+
+def stored_file_path(knowledge_base_id: str, content: Content) -> Path:
+    stored_name = (content.metadata or {}).get("stored_name")
+    if not isinstance(stored_name, str):
+        raise HTTPException(status_code=404, detail="该来源没有本地原文件")
+    path = store.uploads_dir(knowledge_base_id) / Path(stored_name).name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="原文件已丢失")
+    return path

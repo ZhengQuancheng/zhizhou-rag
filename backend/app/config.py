@@ -113,12 +113,8 @@ class Settings(BaseSettings):
         return value.rstrip("/")
 
     @property
-    def uploads_dir(self) -> Path:
-        return self.data_dir / "uploads"
-
-    @property
-    def lancedb_dir(self) -> Path:
-        return self.data_dir / "lancedb"
+    def knowledge_bases_dir(self) -> Path:
+        return self.data_dir / "knowledge-bases"
 
     @property
     def sqlite_file(self) -> Path:
@@ -130,8 +126,7 @@ class Settings(BaseSettings):
 
     def prepare_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.uploads_dir.mkdir(parents=True, exist_ok=True)
-        self.lancedb_dir.mkdir(parents=True, exist_ok=True)
+        self.knowledge_bases_dir.mkdir(parents=True, exist_ok=True)
 
 
 def get_runtime_config_file() -> Path:
